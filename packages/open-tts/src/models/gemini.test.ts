@@ -3,8 +3,11 @@ import {
   geminiTextToSpeech,
   validateApiKeyGemini,
   geminiCallTextToSpeech,
+  isVerbatimGeminiTTSModel,
+  listGeminiVoices,
 } from "./gemini";
 import { DEFAULT_SETTINGS } from "../player/TTSPluginSettings";
+import { TTSErrorInfo } from "./tts-model";
 
 // Create mock functions for Google GenAI
 const mockList = vi.fn();
@@ -452,6 +455,217 @@ describe("Gemini Model", () => {
       await expect(
         geminiCallTextToSpeech("Test", options, DEFAULT_SETTINGS, {}),
       ).rejects.toThrow("Request failed 'INTERNAL'");
+    });
+  });
+
+  describe("Gemini 3.8 verbatim models", () => {
+    const wavBase64 =
+      "UklGRiQAAABXQVZFZm10IBAAAAABAAEAwF0AAIC7AAACABAAZGF0YQAAAAA=";
+    const okResponse = (mimeType: string): Response =>
+      new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ inlineData: { mimeType, data: wavBase64 } }],
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+
+    it("should detect verbatim models by version", () => {
+      expect(isVerbatimGeminiTTSModel("gemini-3.8-flash-tts")).toBe(true);
+      expect(isVerbatimGeminiTTSModel("gemini-3.8-flash-lite-tts")).toBe(true);
+      expect(isVerbatimGeminiTTSModel("gemini-4.0-flash-tts")).toBe(true);
+      expect(isVerbatimGeminiTTSModel("gemini-3.1-flash-tts-preview")).toBe(
+        false,
+      );
+      expect(isVerbatimGeminiTTSModel("gemini-2.5-pro-preview-tts")).toBe(
+        false,
+      );
+      expect(isVerbatimGeminiTTSModel("custom-model")).toBe(false);
+    });
+
+    it("should send only the text, with instructions as speech metadata", async () => {
+      const fetchMock = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValue(okResponse("audio/wav"));
+
+      const result = await geminiCallTextToSpeech(
+        "Hello world",
+        {
+          apiKey: "test-key",
+          model: "gemini-3.8-flash-tts",
+          voice: "Kore",
+          instructions: "Speak calmly",
+        },
+        DEFAULT_SETTINGS,
+        { textBefore: "Earlier sentence." },
+      );
+
+      expect(mockGenerateContent).not.toHaveBeenCalled();
+      const [url, init] = fetchMock.mock.calls[0];
+      expect(url).toBe(
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-tts:generateContent",
+      );
+      expect((init?.headers as Record<string, string>)["x-goog-api-key"]).toBe(
+        "test-key",
+      );
+      expect(JSON.parse(init?.body as string)).toEqual({
+        contents: [
+          {
+            role: "user",
+            parts: [
+              {
+                text: "Hello world",
+                speechMetadata: { style: "Speak calmly" },
+              },
+            ],
+          },
+        ],
+        generationConfig: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: { prebuiltVoiceConfig: { voiceName: "Kore" } },
+          },
+        },
+      });
+      expect(result.format).toBe("wav");
+      expect(result.data).toBeInstanceOf(ArrayBuffer);
+      fetchMock.mockRestore();
+    });
+
+    it("should read raw PCM sample rate from the mime type", async () => {
+      const fetchMock = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValue(okResponse("audio/L16;codec=pcm;rate=16000"));
+
+      const result = await geminiCallTextToSpeech(
+        "Hi",
+        { apiKey: "k", model: "gemini-3.8-flash-lite-tts" },
+        DEFAULT_SETTINGS,
+      );
+
+      expect(JSON.parse(fetchMock.mock.calls[0][1]?.body as string)).toEqual({
+        contents: [{ role: "user", parts: [{ text: "Hi" }] }],
+        generationConfig: { responseModalities: ["AUDIO"] },
+      });
+      expect(result.format).toBe("pcm");
+      expect(result.pcmMetadata?.sampleRate).toBe(16000);
+      fetchMock.mockRestore();
+    });
+
+    it("should map HTTP errors to TTSErrorInfo", async () => {
+      const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 429,
+              message: "Quota exceeded",
+              status: "RESOURCE_EXHAUSTED",
+            },
+          }),
+          { status: 429 },
+        ),
+      );
+
+      const error = await geminiCallTextToSpeech(
+        "Hi",
+        { apiKey: "k", model: "gemini-3.8-flash-tts" },
+        DEFAULT_SETTINGS,
+      ).catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(TTSErrorInfo);
+      const info = error as TTSErrorInfo;
+      expect(info.httpErrorCode).toBe(429);
+      expect(info.isRetryable).toBe(true);
+      expect(info.ttsJsonMessage()).toBe("Quota exceeded");
+      expect(info.message).toBe("Request failed 'RESOURCE_EXHAUSTED'");
+      fetchMock.mockRestore();
+    });
+  });
+
+  describe("listGeminiVoices", () => {
+    it("should follow pagination and map voice fields", async () => {
+      const fetchMock = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              voices: [
+                {
+                  id: "zh-cn-concierge-1",
+                  display_name: "Concierge 1",
+                  language_code: "zh-CN",
+                  gender: "male",
+                  persona: "Concierge & EA",
+                  description: "Speaks Mandarin.",
+                },
+              ],
+              next_page_token: "page-2",
+            }),
+          ),
+        )
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              voices: [
+                { id: "kore", display_name: "Kore", language_code: "en-US" },
+              ],
+            }),
+          ),
+        );
+
+      const voices = await listGeminiVoices("test-key");
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[0][0]).toBe(
+        "https://generativelanguage.googleapis.com/v1beta/voices?page_size=1000",
+      );
+      expect(fetchMock.mock.calls[1][0]).toBe(
+        "https://generativelanguage.googleapis.com/v1beta/voices?page_size=1000&page_token=page-2",
+      );
+      expect(voices).toEqual([
+        {
+          id: "zh-cn-concierge-1",
+          displayName: "Concierge 1",
+          languageCode: "zh-CN",
+          gender: "male",
+          persona: "Concierge & EA",
+          description: "Speaks Mandarin.",
+        },
+        {
+          id: "kore",
+          displayName: "Kore",
+          languageCode: "en-US",
+          gender: undefined,
+          persona: undefined,
+          description: undefined,
+        },
+      ]);
+      fetchMock.mockRestore();
+    });
+
+    it("should throw TTSErrorInfo on HTTP errors", async () => {
+      const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: {
+              code: 400,
+              message: "API key not valid",
+              status: "INVALID_ARGUMENT",
+            },
+          }),
+          { status: 400 },
+        ),
+      );
+
+      await expect(listGeminiVoices("bad")).rejects.toBeInstanceOf(
+        TTSErrorInfo,
+      );
+      fetchMock.mockRestore();
     });
   });
 });

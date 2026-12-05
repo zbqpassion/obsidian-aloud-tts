@@ -216,7 +216,7 @@ export const DEFAULT_SETTINGS: TTSPluginSettings = {
   autoScrollPlayerView: true,
   // gemini
   gemini_apiKey: "",
-  gemini_ttsModel: "gemini-2.5-flash-preview-tts",
+  gemini_ttsModel: "gemini-3.8-flash-tts",
   gemini_ttsVoice: "Zephyr",
   gemini_ttsInstructions: undefined,
   // hume

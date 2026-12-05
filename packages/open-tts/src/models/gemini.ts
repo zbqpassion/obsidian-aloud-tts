@@ -141,6 +141,9 @@ export async function geminiCallTextToSpeech(
   context: AudioTextContext = {},
   signal?: AbortSignal,
 ): Promise<AudioData> {
+  if (isVerbatimGeminiTTSModel(options.model)) {
+    return await geminiVerbatimTextToSpeech(text, options, signal);
+  }
   const ai = new GoogleGenAI({ apiKey: options.apiKey });
   let response: GenerateContentResponse;
   try {
@@ -166,19 +169,188 @@ export async function geminiCallTextToSpeech(
     }
     throw mapGenAIError(error);
   }
+  return inlineAudioToAudioData(response);
+}
+
+/**
+ * Gemini 3.8 and later TTS models read the request text verbatim: wrapping it
+ * in a prompt makes them speak the prompt (for example the previous context)
+ * instead of the content. Older models need the prompt to stay in audio mode.
+ */
+export function isVerbatimGeminiTTSModel(model: string): boolean {
+  const match = /^gemini-(\d+)\.(\d+)/.exec(model);
+  if (!match) {
+    return false;
+  }
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major > 3 || (major === 3 && minor >= 8);
+}
+
+interface GeminiRestPart {
+  text: string;
+  speechMetadata?: { style: string };
+}
+
+/**
+ * Calls a verbatim Gemini TTS model through the REST API. The bundled SDK
+ * drops `speechMetadata` from parts, and that field is the only place these
+ * models accept style instructions.
+ */
+async function geminiVerbatimTextToSpeech(
+  text: string,
+  options: TTSModelOptions,
+  signal?: AbortSignal,
+): Promise<AudioData> {
+  const part: GeminiRestPart = { text };
+  if (options.instructions) {
+    part.speechMetadata = { style: options.instructions };
+  }
+  const body = {
+    contents: [{ role: "user", parts: [part] }],
+    generationConfig: {
+      responseModalities: ["AUDIO"],
+      ...(options.voice && {
+        speechConfig: {
+          voiceConfig: { prebuiltVoiceConfig: { voiceName: options.voice } },
+        },
+      }),
+    },
+  };
+  const url = `${GEMINI_API_URL}/v1beta/models/${encodeURIComponent(options.model)}:generateContent`;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": options.apiKey ?? "",
+    },
+    body: JSON.stringify(body),
+    signal,
+  });
+  const responseText = await response.text();
+  if (!response.ok) {
+    throw geminiHttpError(responseText, response.status);
+  }
+  return inlineAudioToAudioData(
+    JSON.parse(responseText) as GenerateContentResponse,
+  );
+}
+
+/** A voice from the Gemini voice library (`GET /v1beta/voices`). */
+export interface GeminiVoice {
+  id: string;
+  displayName: string;
+  languageCode: string;
+  gender?: string;
+  persona?: string;
+  description?: string;
+}
+
+interface GeminiVoiceListResponse {
+  voices?: {
+    id: string;
+    display_name?: string;
+    language_code?: string;
+    gender?: string;
+    persona?: string;
+    description?: string;
+  }[];
+  next_page_token?: string;
+}
+
+/**
+ * Lists every voice in the Gemini voice library, following pagination. The
+ * library includes the 30 studio voices plus the extended voices that only
+ * Gemini 3.8 and later TTS models accept.
+ */
+export async function listGeminiVoices(
+  apiKey: string,
+  signal?: AbortSignal,
+): Promise<GeminiVoice[]> {
+  const voices: GeminiVoice[] = [];
+  let pageToken: string | undefined;
+  do {
+    const params = new URLSearchParams({ page_size: "1000" });
+    if (pageToken) {
+      params.set("page_token", pageToken);
+    }
+    const response = await fetch(`${GEMINI_API_URL}/v1beta/voices?${params}`, {
+      headers: { "x-goog-api-key": apiKey },
+      signal,
+    });
+    const responseText = await response.text();
+    if (!response.ok) {
+      throw geminiHttpError(responseText, response.status);
+    }
+    const page = JSON.parse(responseText) as GeminiVoiceListResponse;
+    for (const voice of page.voices ?? []) {
+      voices.push({
+        id: voice.id,
+        displayName: voice.display_name || voice.id,
+        languageCode: voice.language_code || "",
+        gender: voice.gender,
+        persona: voice.persona,
+        description: voice.description,
+      });
+    }
+    pageToken = page.next_page_token || undefined;
+  } while (pageToken);
+  return voices;
+}
+
+function geminiHttpError(
+  responseText: string,
+  httpStatus: number,
+): TTSErrorInfo {
+  let geminiError:
+    | { message?: string; status?: string; code?: number; details?: unknown }
+    | undefined;
+  try {
+    geminiError = JSON.parse(responseText)?.error;
+  } catch {
+    geminiError = undefined;
+  }
+  const status = geminiError?.status || `HTTP ${httpStatus}`;
+  return new TTSErrorInfo(
+    status,
+    {
+      error: {
+        message:
+          geminiError?.message ||
+          responseText.trim().slice(0, 200) ||
+          `HTTP ${httpStatus}`,
+        type: status,
+        code: String(geminiError?.code ?? httpStatus),
+        param: (geminiError?.details as string | null | undefined) ?? null,
+      },
+    },
+    httpStatus,
+  );
+}
+
+/**
+ * Reads the audio part of a Gemini response. Older models return raw 16-bit
+ * PCM; 3.8 and later return a WAV file unless asked for raw PCM.
+ */
+function inlineAudioToAudioData(response: GenerateContentResponse): AudioData {
   const res = response.candidates?.[0]?.content?.parts?.[0];
   const generation = res?.inlineData?.data;
   if (!generation) {
     console.error("Gemini response missing generations:", res);
     throw new Error("Gemini response missing generations");
   }
-
-  // Return native PCM format - conversion happens in the shared audio layer
+  const data = base64ToArrayBuffer(generation);
+  const mimeType = res?.inlineData?.mimeType?.toLowerCase() ?? "";
+  if (mimeType.includes("wav")) {
+    return { data, format: "wav" };
+  }
+  const rate = /rate=(\d+)/.exec(mimeType);
+  // Native PCM - conversion happens in the shared audio layer
   return {
-    data: base64ToArrayBuffer(generation),
+    data,
     format: "pcm",
     pcmMetadata: {
-      sampleRate: 24000,
+      sampleRate: rate ? Number(rate[1]) : 24000,
       channels: 1,
       bitDepth: 16,
     },
